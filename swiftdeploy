@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+import json, os, re, socket, subprocess, sys, time, urllib.request
+
+def _ensure_deps():
+    missing = []
+    try: import yaml
+    except: missing.append("pyyaml")
+    try: from jinja2 import Environment
+    except: missing.append("jinja2")
+    if missing:
+        subprocess.run([sys.executable,"-m","pip","install","--quiet","--break-system-packages",*missing], check=True)
+
+_ensure_deps()
+import yaml
+from jinja2 import Environment, FileSystemLoader
+
+ROOT         = os.path.dirname(os.path.abspath(__file__))
+MANIFEST     = os.path.join(ROOT, "manifest.yaml")
+NGINX_CONF   = os.path.join(ROOT, "nginx.conf")
+COMPOSE_FILE = os.path.join(ROOT, "docker-compose.yml")
+TEMPLATE_DIR = os.path.join(ROOT, "templates")
+SVC          = "api"
+
+def _load():
+    with open(MANIFEST) as f: return yaml.safe_load(f)
+
+def _render(manifest):
+    env = Environment(loader=FileSystemLoader(TEMPLATE_DIR), keep_trailing_newline=True)
+    open(NGINX_CONF,   "w").write(env.get_template("nginx.conf.j2").render(**manifest))
+    open(COMPOSE_FILE, "w").write(env.get_template("docker-compose.yml.j2").render(**manifest))
+
+def _dc(*args):
+    return subprocess.run(["docker","compose","-f",COMPOSE_FILE,*args], cwd=ROOT)
+
+def _wait(url, timeout=60):
+    t = time.time()+timeout
+    while time.time()<t:
+        try:
+            r = urllib.request.urlopen(url, timeout=4)
+            if json.loads(r.read()).get("status")=="ok": return True
+        except: pass
+        print("  ⏳ waiting …"); time.sleep(3)
+    return False
+
+def cmd_init():
+    print("[swiftdeploy] init"); m=_load(); _render(m)
+    print(f"  ✅ {NGINX_CONF}\n  ✅ {COMPOSE_FILE}")
+
+def cmd_validate():
+    print("[swiftdeploy] validate\n"); ok=0; m=None
+    print("1/5 manifest.yaml valid YAML")
+    try: m=_load(); print("  ✅ PASS"); ok+=1
+    except Exception as e: print(f"  ❌ {e}")
+
+    print("\n2/5 Required fields present")
+    req=[("services","image"),("services","port"),("nginx","image"),("nginx","port"),("network","name"),("network","driver_type")]
+    miss=[f"{s}.{k}" for s,k in req if not (m or {}).get(s,{}).get(k)]
+    if miss: print(f"  ❌ Missing: {', '.join(miss)}")
+    else:    print("  ✅ PASS"); ok+=1
+
+    print("\n3/5 Docker image exists locally")
+    img=(m or {}).get("services",{}).get("image","")
+    r=subprocess.run(["docker","image","inspect",img],capture_output=True)
+    if r.returncode==0: print(f"  ✅ PASS ({img})"); ok+=1
+    else: print(f"  ❌ Image '{img}' not found")
+
+    print("\n4/5 Nginx port free")
+    port=(m or {}).get("nginx",{}).get("port",8080)
+    s=socket.socket(); s.settimeout(1)
+    used=s.connect_ex(("127.0.0.1",port))==0; s.close()
+    if used:
+        own=subprocess.run(["docker","ps","--filter","name=swiftdeploy-nginx","--format","{{.Names}}"],capture_output=True,text=True)
+        if "swiftdeploy-nginx" in own.stdout:
+            print(f"  ✅ PASS (port {port} held by swiftdeploy-nginx — stack is live)"); ok+=1
+        else:
+            print(f"  ❌ Port {port} in use by another process")
+
+    print("\n5/5 nginx.conf syntax valid")
+    if not os.path.isfile(NGINX_CONF): print(f"  ❌ {NGINX_CONF} not found — run init first")
+    else:
+        img2=(m or {}).get("nginx",{}).get("image","nginx:latest")
+        r=subprocess.run(["docker","run","--rm","--add-host","api:127.0.0.1","-v",f"{NGINX_CONF}:/etc/nginx/conf.d/default.conf:ro",img2,"nginx","-t"],capture_output=True,text=True)
+        if r.returncode==0: print("  ✅ PASS"); ok+=1
+        else: print(f"  ❌ {r.stderr.strip()}")
+
+    print(f"\n{'─'*40}")
+    if ok==5: print("✅  All 5/5 checks passed!"); sys.exit(0)
+    else:     print(f"❌  {ok}/5 passed"); sys.exit(1)
+
+def cmd_deploy():
+    cmd_init()
+    print("\n[swiftdeploy] docker compose up …")
+    if _dc("up","-d","--build").returncode!=0: sys.exit(1)
+    m=_load(); url=f"http://localhost:{m['nginx']['port']}/healthz"
+    print(f"\n[swiftdeploy] Health check → {url}")
+    if _wait(url,60):
+        d=json.loads(urllib.request.urlopen(url,timeout=5).read())
+        print(f"  ✅ Healthy — uptime {d['uptime']}s")
+        print(f"\n🚀  http://localhost:{m['nginx']['port']}/")
+    else:
+        print("❌  Timed out"); _dc("logs","--tail=40"); sys.exit(1)
+
+def cmd_promote(mode):
+    if mode not in ("canary","stable"): print(f"❌ Use canary|stable"); sys.exit(1)
+    print(f"[swiftdeploy] promote → {mode}")
+    m=_load(); m["services"]["mode"]=mode
+    with open(MANIFEST,"w") as f: yaml.dump(m,f,default_flow_style=False,sort_keys=False)
+    _render(m); print("  ✅ manifest + compose updated")
+    if _dc("up","-d","--force-recreate","--no-deps",SVC).returncode!=0: sys.exit(1)
+    url=f"http://localhost:{m['nginx']['port']}/healthz"
+    if _wait(url,30):
+        d=json.loads(urllib.request.urlopen(url,timeout=5).read())
+        print(f"  ✅ {mode} mode live — uptime {d['uptime']}s")
+    else: print("❌  Timed out"); sys.exit(1)
+
+def cmd_teardown(clean=False):
+    print("[swiftdeploy] teardown"); _dc("down","--volumes","--remove-orphans")
+    if clean:
+        for f in (NGINX_CONF,COMPOSE_FILE):
+            os.path.isfile(f) and os.remove(f) and print(f"  deleted {f}")
+    print("✅  Done")
+
+if __name__=="__main__":
+    if len(sys.argv)<2: print("Usage: ./swiftdeploy <init|validate|deploy|promote|teardown>"); sys.exit(1)
+    c=sys.argv[1]
+    if c=="init":      cmd_init()
+    elif c=="validate": cmd_validate()
+    elif c=="deploy":   cmd_deploy()
+    elif c=="promote":
+        if len(sys.argv)<3: print("Usage: ./swiftdeploy promote <canary|stable>"); sys.exit(1)
+        cmd_promote(sys.argv[2])
+    elif c=="teardown": cmd_teardown("--clean" in sys.argv)
+    else: print(f"Unknown: {c}"); sys.exit(1)
